@@ -752,11 +752,13 @@ public:
     initPostQueue(size_t post_queue_size);
 
     /** Set callback for XFER_ID tracking.
-     *  Signature: (imm_data, sender_agent_idx_in_our_table). sender_agent_idx is
+     *  Signature: (xfer_id, sender_agent_idx_in_our_table, writes). sender_agent_idx is
      *  resolved from the source address of the fi_writemsg (with remote completion)
-     *  completion; imm_data supplies only the message type and XFER_ID. */
+     *  completion; its imm_data supplies only the message type and XFER_ID. The remote writes
+     *  of one CQ read are reported once per run of the same XFER_ID and sender, with the
+     *  number of writes in the run, after the read's entries are processed. */
     void
-    setXferIdCallback(std::function<void(uint64_t, uint32_t)> callback);
+    setXferIdCallback(std::function<void(uint16_t, uint32_t, uint32_t)> callback);
 
     /** Set callback for transfer-error messages from an initiator.
      *  Signature: (xfer_id, sender_agent_idx_in_our_table, final_completions).
@@ -859,7 +861,7 @@ private:
     // Callback functions. Receive completions carry the sender's index in OUR table,
     // resolved from the completion's source address (see resolveSourceAddress()).
     std::function<void(const std::string &, uint32_t)> notificationCallback;
-    std::function<void(uint64_t, uint32_t)> xferIdCallback;
+    std::function<void(uint16_t, uint32_t, uint32_t)> xferIdCallback;
     std::function<void(const std::string &)> handshakeCallback;
     std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
 
@@ -889,7 +891,8 @@ private:
     void
     mapSourceAddress(fi_addr_t fi_addr, uint32_t agent_idx) const;
 
-    /** Successful data completions of one CQ read, counted per run of the same sink. */
+    /** Successful data completions of one CQ read, counted per run of the same sink, and its
+     *  remote writes, counted per run of the same XFER_ID and sender. */
     class CompletionBatch;
 
     /** Release a request that will not complete and report it to its owner with status: a
@@ -912,7 +915,9 @@ private:
     nixl_status_t
     processRecvCompletion(struct fi_cq_data_entry *comp, fi_addr_t src_addr) const;
     nixl_status_t
-    processRemoteWriteCompletion(struct fi_cq_data_entry *comp, fi_addr_t src_addr) const;
+    processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
+                                 fi_addr_t src_addr,
+                                 CompletionBatch &batch) const;
 };
 
 

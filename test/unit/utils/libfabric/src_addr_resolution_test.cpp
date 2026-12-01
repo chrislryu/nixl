@@ -304,9 +304,11 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
     TEST_ASSERT(rail.insertAddress(eps_p[0].data(), 300, &addr_p) == NIXL_SUCCESS, "insert P");
     TEST_ASSERT(rail.insertAddress(eps_q[0].data(), 90000, &addr_q) == NIXL_SUCCESS, "insert Q");
 
-    std::vector<std::pair<uint16_t, uint32_t>> seen; // (xfer_id, agent_idx)
-    rail.setXferIdCallback([&seen](uint64_t imm_data, uint32_t agent_idx) {
-        seen.emplace_back(static_cast<uint16_t>(NIXL_GET_XFER_ID_FROM_IMM(imm_data)), agent_idx);
+    std::vector<std::pair<uint16_t, uint32_t>> seen; // (xfer_id, agent_idx), once per write
+    rail.setXferIdCallback([&seen](uint16_t xfer_id, uint32_t agent_idx, uint32_t writes) {
+        for (uint32_t i = 0; i < writes; ++i) {
+            seen.emplace_back(xfer_id, agent_idx);
+        }
     });
 
     auto make_write = [](uint16_t xfer_id, fi_addr_t src) {
@@ -343,6 +345,77 @@ testRemoteWriteCompletionAttribution(nixlLibfabricRailManager &mgr) {
     // Dropped locally; reporting it would fail whichever API call progressed the CQ.
     TEST_ASSERT(st == NIXL_SUCCESS, "unattributable write completion is dropped, not an error");
     TEST_ASSERT(seen.empty(), "unattributable write completion is not credited to any peer");
+
+    rail.setXferIdCallback(nullptr);
+    return 0;
+}
+
+// The remote writes of one CQ read are reported once per run of the same XFER_ID and sender,
+// with the run's write count; a different XFER_ID or sender starts a new run.
+static int
+testRemoteWriteRuns(nixlLibfabricRailManager &mgr) {
+    NIXL_INFO << "  testRemoteWriteRuns";
+    mock_av_reset();
+    queue_reset();
+
+    nixlLibfabricRail &rail = mgr.getRail(1);
+    const auto eps_p = makeEndpoints("peerP", 1);
+    const auto eps_q = makeEndpoints("peerQ", 1);
+    fi_addr_t addr_p = FI_ADDR_UNSPEC, addr_q = FI_ADDR_UNSPEC;
+    TEST_ASSERT(rail.insertAddress(eps_p[0].data(), 5, &addr_p) == NIXL_SUCCESS, "insert P");
+    TEST_ASSERT(rail.insertAddress(eps_q[0].data(), 6, &addr_q) == NIXL_SUCCESS, "insert Q");
+
+    struct Call {
+        uint16_t xfer_id;
+        uint32_t agent_idx;
+        uint32_t writes;
+    };
+
+    std::vector<Call> calls;
+    rail.setXferIdCallback([&calls](uint16_t xfer_id, uint32_t agent_idx, uint32_t writes) {
+        calls.push_back({xfer_id, agent_idx, writes});
+    });
+
+    auto make_write = [](uint16_t xfer_id, fi_addr_t src) {
+        FakeCompletion fc{};
+        fc.entry.flags = FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA | FI_RMA;
+        fc.entry.len = 16384;
+        fc.entry.data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id, 0);
+        fc.src_addr = src;
+        return fc;
+    };
+
+    // P7 P7 P7 Q7 Q7 P8 P7: runs (7, P, 3) (7, Q, 2) (8, P, 1) (7, P, 1)
+    for (const auto &w : std::vector<std::pair<uint16_t, fi_addr_t>>{{7, addr_p},
+                                                                     {7, addr_p},
+                                                                     {7, addr_p},
+                                                                     {7, addr_q},
+                                                                     {7, addr_q},
+                                                                     {8, addr_p},
+                                                                     {7, addr_p}}) {
+        pending_completions.push_back(make_write(w.first, w.second));
+    }
+
+    TEST_ASSERT(rail.progressCompletionQueue() == NIXL_SUCCESS, "writes processed");
+    TEST_ASSERT(calls.size() == 4, "one call per run");
+    TEST_ASSERT(calls[0].xfer_id == 7 && calls[0].agent_idx == 5 && calls[0].writes == 3,
+                "first run: 3 writes of 7 from P");
+    TEST_ASSERT(calls[1].xfer_id == 7 && calls[1].agent_idx == 6 && calls[1].writes == 2,
+                "second run: 2 writes of 7 from Q");
+    TEST_ASSERT(calls[2].xfer_id == 8 && calls[2].agent_idx == 5 && calls[2].writes == 1,
+                "third run: 1 write of 8 from P");
+    TEST_ASSERT(calls[3].xfer_id == 7 && calls[3].agent_idx == 5 && calls[3].writes == 1,
+                "fourth run: 1 write of 7 from P");
+
+    // A run does not continue into the next CQ read
+    queue_reset();
+    calls.clear();
+    pending_completions.push_back(make_write(9, addr_q));
+    TEST_ASSERT(rail.progressCompletionQueue() == NIXL_SUCCESS, "second read processed");
+    pending_completions.push_back(make_write(9, addr_q));
+    TEST_ASSERT(rail.progressCompletionQueue() == NIXL_SUCCESS, "third read processed");
+    TEST_ASSERT(calls.size() == 2 && calls[0].writes == 1 && calls[1].writes == 1,
+                "each read reports its own run");
 
     rail.setXferIdCallback(nullptr);
     return 0;
@@ -496,6 +569,9 @@ main() {
         return res;
     }
     if ((res = testRemoteWriteCompletionAttribution(mgr)) != 0) {
+        return res;
+    }
+    if ((res = testRemoteWriteRuns(mgr)) != 0) {
         return res;
     }
     if ((res = testRecvCompletionAttribution(mgr)) != 0) {
