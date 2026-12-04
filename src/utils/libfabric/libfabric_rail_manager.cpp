@@ -1256,6 +1256,13 @@ nixlLibfabricRailManager::postControlMessage(
 
 nixl_status_t
 nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
+    return progressActiveRails(cuda_device, 0, 1);
+}
+
+nixl_status_t
+nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device,
+                                              size_t shard,
+                                              size_t num_shards) {
     // Reused by every call on this thread, so progress stops allocating once the list has grown
     // to the rail count. One per thread, because the progress thread and application threads
     // can progress at the same time. Reuse is safe only because nothing a rail's progress runs
@@ -1273,6 +1280,16 @@ nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
                 rails_to_process.push_back(rail_id);
             }
         }
+    }
+    if (num_shards > 1) {
+        // The rails in rail id order go round robin over the shards: shard k progresses the
+        // rails at positions k, k + num_shards, ..., so every rail belongs to one shard.
+        std::sort(rails_to_process.begin(), rails_to_process.end());
+        size_t keep = 0;
+        for (size_t i = shard; i < rails_to_process.size(); i += num_shards) {
+            rails_to_process[keep++] = rails_to_process[i];
+        }
+        rails_to_process.resize(keep);
     }
 
     // CQ progress on a rail can execute the CUDA IPC copies for RMA that a peer on the same host
@@ -1331,8 +1348,16 @@ nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
         if (per_rail_cuda_device) {
             rails_[rail_id]->applyVramDeviceForProgress();
         }
-        // Process completions on rails
+        // Process completions on rails. With several progress threads, a rail that just moved
+        // to another shard may still be progressed there: skip it rather than consume its
+        // post queue from two threads.
+        if (num_shards > 1 && !rails_[rail_id]->tryBeginProgress()) {
+            continue;
+        }
         nixl_status_t status = rails_[rail_id]->progressCompletionQueue();
+        if (num_shards > 1) {
+            rails_[rail_id]->endProgress();
+        }
         if (status == NIXL_SUCCESS) {
             any_completions = true;
             NIXL_DEBUG << "Processed completions on rail " << rail_id;

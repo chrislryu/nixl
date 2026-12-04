@@ -219,8 +219,10 @@ private:
     std::deque<std::shared_ptr<nixlLibfabricConnection>> pending_replies_;
     std::atomic<bool> cm_thread_stop_{false};
 
-    // Progress thread for rail CQs
-    std::thread progress_thread_;
+    // Progress threads for rail CQs: pt_threads of them with the progress thread enabled, none
+    // otherwise. They are alike, each progressing its share of the rails (see
+    // nixlLibfabricRailManager::progressActiveRails()).
+    std::vector<std::thread> progress_threads_;
     std::atomic<bool> progress_thread_stop_;
 
     // Mutex for connection state tracking
@@ -335,7 +337,10 @@ private:
     postShutdownCompletion();
     // Progress thread for rail CQs
     nixl_status_t
-    progressThread();
+    progressThread(size_t shard, size_t num_shards);
+    // Number of progress threads from pt_threads (see NIXL_LIBFABRIC_PT_THREADS_AUTO)
+    size_t
+    progressThreadCount() const;
 
 
     // Engine message processing methods.

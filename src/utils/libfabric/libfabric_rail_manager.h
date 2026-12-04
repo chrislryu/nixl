@@ -332,6 +332,12 @@ public:
     nixl_status_t
     progressActiveRails(ProgressCudaDevice cuda_device);
 
+    /** progressActiveRails() for one of num_shards progress threads. The rails, rail 0 included,
+     *  go round robin over the shards in rail id order. A rail another thread is progressing is
+     *  skipped, so each rail has one consumer at a time. */
+    nixl_status_t
+    progressActiveRails(ProgressCudaDevice cuda_device, size_t shard, size_t num_shards);
+
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise
      */

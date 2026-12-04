@@ -237,6 +237,10 @@ public:
     std::vector<std::string>
     getEfaDevicesForPci(const std::string &pci_bus_id) const;
 
+    // The most EFA devices paired with one accelerator, 0 when no accelerator has one
+    size_t
+    getMaxEfaDevicesPerAccel() const;
+
     // True when obj is a PCIe switch, that is a bridge whose upstream side is PCI.
     // Applied to the common ancestor of two devices, it reports whether a PCIe path runs
     // between them.

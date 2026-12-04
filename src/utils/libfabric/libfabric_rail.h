@@ -687,6 +687,17 @@ public:
     void
     setProgressThreadEnabled(bool enabled);
 
+    /** Claim this rail for one progress thread; false if another thread has it */
+    bool
+    tryBeginProgress() {
+        return !progress_busy_.exchange(true, std::memory_order_acquire);
+    }
+
+    void
+    endProgress() {
+        progress_busy_.store(false, std::memory_order_release);
+    }
+
     /** Check if progress thread is enabled for this rail */
     bool
     isProgressThreadEnabled() const {
@@ -843,6 +854,7 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+    std::atomic<bool> progress_busy_{false};
 
     // Whether drainPostQueue() holds ep_mutex_ across an FI_MORE group (see setGroupEpLock())
     bool group_ep_lock_ = NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK != 0;

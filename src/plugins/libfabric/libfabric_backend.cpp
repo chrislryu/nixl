@@ -17,6 +17,7 @@
  */
 
 #include "libfabric_backend.h"
+#include "libfabric/libfabric_topology.h"
 #include "serdes/serdes.h"
 #include "common/configuration.h"
 #include "common/nixl_log.h"
@@ -27,12 +28,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <deque>
 #include <functional>
 #include <iomanip>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 
 /****************************************
@@ -607,16 +611,29 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                 }
             }
 
-            NIXL_INFO << "Starting Progress thread for rails with delay: "
+            // Each progress thread progresses its share of the rails (see progressActiveRails())
+            const size_t pt_threads = progressThreadCount();
+            NIXL_INFO << "Starting " << pt_threads << " Progress thread(s) for rails with delay: "
                       << progress_thread_delay_.count() << " microseconds";
             progress_thread_stop_ = false;
-            progress_thread_ = std::thread(&nixlLibfabricEngine::progressThread, this);
-
-            if (!progress_thread_.joinable()) {
-                NIXL_ERROR << "Failed to start Progress thread";
+            progress_threads_.reserve(pt_threads);
+            try {
+                for (size_t shard = 0; shard < pt_threads; ++shard) {
+                    progress_threads_.emplace_back(
+                        &nixlLibfabricEngine::progressThread, this, shard, pt_threads);
+                }
+            }
+            catch (const std::system_error &e) {
+                // Stop the threads that did start, so that none is left joinable
+                progress_thread_stop_ = true;
+                for (auto &t : progress_threads_) {
+                    t.join();
+                }
+                progress_threads_.clear();
+                NIXL_ERROR << "Failed to start Progress thread: " << e.what();
                 throw std::runtime_error("Failed to start Progress thread");
             }
-            NIXL_INFO << "Progress thread started successfully";
+            NIXL_INFO << "Progress thread(s) started successfully";
         } else {
             NIXL_DEBUG << "Progress thread disabled, using manual progress in checkXfer/getNotifs";
         }
@@ -626,6 +643,46 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
         cleanup();
         throw;
     }
+}
+
+size_t
+nixlLibfabricEngine::progressThreadCount() const {
+    // auto: one thread per EFA device paired with an accelerator, the most any accelerator has,
+    // so that a process gets one thread per data rail of its GPU
+    size_t auto_count = 1;
+    if (const nixlLibfabricTopology *topology = rail_manager_.getTopology()) {
+        auto_count = std::clamp<size_t>(
+            topology->getMaxEfaDevicesPerAccel(), 1, NIXL_LIBFABRIC_MAX_PT_THREADS);
+    }
+
+    // NIXL_LIBFABRIC_PT_THREADS overrides the parameter
+    std::string setting;
+    if (LibfabricUtils::getCustomStringParam(getCustomParams(), "pt_threads", setting) !=
+        NIXL_SUCCESS) {
+        setting = NIXL_LIBFABRIC_PT_THREADS_AUTO;
+    }
+    std::transform(setting.begin(), setting.end(), setting.begin(), [](unsigned char c) {
+        return std::tolower(c);
+    });
+
+    size_t count = auto_count;
+    if (setting != NIXL_LIBFABRIC_PT_THREADS_AUTO) {
+        size_t parsed = 0;
+        const char *last = setting.data() + setting.size();
+        const auto [ptr, ec] = std::from_chars(setting.data(), last, parsed);
+        if (ec == std::errc() && ptr == last && parsed >= 1 &&
+            parsed <= NIXL_LIBFABRIC_MAX_PT_THREADS) {
+            count = parsed;
+        } else {
+            NIXL_WARN << "Invalid pt_threads value '" << setting << "': expecting "
+                      << NIXL_LIBFABRIC_PT_THREADS_AUTO << " or 1 to "
+                      << NIXL_LIBFABRIC_MAX_PT_THREADS << ", using "
+                      << NIXL_LIBFABRIC_PT_THREADS_AUTO << " (" << auto_count << ")";
+            setting = NIXL_LIBFABRIC_PT_THREADS_AUTO;
+        }
+    }
+    NIXL_INFO << "Progress threads: " << count << " (pt_threads=" << setting << ")";
+    return count;
 }
 
 void
@@ -671,11 +728,15 @@ nixlLibfabricEngine::~nixlLibfabricEngine() {
         progress_thread_stop_.store(true);
     }
 
-    if (progress_thread_enabled_ && progress_thread_.joinable()) {
-        NIXL_DEBUG << "Waiting for Progress thread to exit";
-        progress_thread_.join();
-        NIXL_DEBUG << "Progress thread joined successfully";
-    } else if (!progress_thread_enabled_) {
+    if (!progress_threads_.empty()) {
+        NIXL_DEBUG << "Waiting for " << progress_threads_.size() << " Progress thread(s) to exit";
+        for (auto &t : progress_threads_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        NIXL_DEBUG << "Progress thread(s) joined successfully";
+    } else {
         NIXL_DEBUG << "Progress thread was not running";
     }
     NIXL_DEBUG << "All threads stopped, now cleaning up resources";
@@ -2093,15 +2154,15 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
 
 // Progress thread that continuously processes completions only on rails
 nixl_status_t
-nixlLibfabricEngine::progressThread() {
+nixlLibfabricEngine::progressThread(size_t shard, size_t num_shards) {
     NIXL_DEBUG << "PT: Thread started successfully for rails only";
     // Main progress loop - continuously process completions only on rails
     while (!progress_thread_stop_.load()) {
         // Process completions only on rails (non-blocking)
         bool any_completions = false;
         // Target-side shm CUDA IPC copies run here and need the device of the targeted VRAM
-        nixl_status_t status =
-            rail_manager_.progressActiveRails(nixlLibfabricRailManager::ProgressCudaDevice::Set);
+        nixl_status_t status = rail_manager_.progressActiveRails(
+            nixlLibfabricRailManager::ProgressCudaDevice::Set, shard, num_shards);
         if (status == NIXL_SUCCESS) {
             any_completions = true;
             NIXL_DEBUG << "PT: Processed completions on rails";
