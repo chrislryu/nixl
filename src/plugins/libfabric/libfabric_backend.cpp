@@ -395,9 +395,9 @@ nixlLibfabricEngine::vramApplyCtxEx(bool &use_cuda_addr_wa) const {
 
 nixlLibfabricBackendH::nixlLibfabricBackendH(nixl_xfer_op_t op, const std::string &remote_agent)
     : completed_requests_(0),
-      submitted_requests_(0),
-      error_status_(NIXL_SUCCESS),
       successful_requests_(0),
+      error_status_(NIXL_SUCCESS),
+      submitted_requests_(0),
       xfer_error_sent_(false),
       operation_(op),
       remote_agent_(remote_agent),

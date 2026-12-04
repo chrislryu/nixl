@@ -122,10 +122,13 @@ public:
 /** Request handle for multi-rail transfer operations, and the completion sink of its requests */
 class nixlLibfabricBackendH : public nixlBackendReqH, public nixlLibfabricCompletionSink {
 private:
-    std::atomic<size_t> completed_requests_; // Atomic count of completed requests
-    std::atomic<size_t> submitted_requests_; // Total number of submitted requests
-    std::atomic<nixl_status_t> error_status_; // Error status from CQ failures
+    // Written by the progress threads for every batch of completions (complete_requests()). On a
+    // cache line of their own, away from post_xfer_id and the other fields that posting reads
+    // for every descriptor.
+    alignas(64) std::atomic<size_t> completed_requests_; // Atomic count of completed requests
     std::atomic<size_t> successful_requests_; // Requests that completed without an error
+    std::atomic<nixl_status_t> error_status_; // Error status from CQ failures
+    alignas(64) std::atomic<size_t> submitted_requests_; // Total number of submitted requests
     std::atomic<bool> xfer_error_sent_; // Target already told about the failure
 
 public:

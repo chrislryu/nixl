@@ -455,12 +455,13 @@ private:
     // EFA device to rail mapping
     std::unordered_map<std::string, size_t> efa_device_to_rail_map;
 
-    // active rails with reference counting (always positive)
-    std::unordered_map<size_t, size_t> active_rails_;
+    // active rails with reference counting (always positive). Every progress loop takes the
+    // mutex, so the two have cache lines of their own, away from what posting reads.
+    alignas(64) std::unordered_map<size_t, size_t> active_rails_;
     mutable std::mutex active_rails_mutex_;
 
     // rail selection policy for DRAM memory type
-    std::unique_ptr<nixlLibfabricRailSelectionPolicy> dram_rail_selection_policy_;
+    alignas(64) std::unique_ptr<nixlLibfabricRailSelectionPolicy> dram_rail_selection_policy_;
 
     // get rail count limit for DRAM memory type, either computed or from user
     bool

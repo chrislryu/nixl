@@ -806,7 +806,9 @@ public:
     getRailInfo() const;
 
 private:
-    // Core libfabric resources
+    // Core libfabric resources. Posting threads read them for every descriptor; only setup and
+    // teardown write them, so they share no cache line with what progress writes (ep_mutex_,
+    // progress_busy_).
     struct fi_info *info; // from rail_infos[rail_id]
     struct fid_fabric *fabric; // from rail_fabrics[rail_id]
     struct fid_domain *domain; // from rail_domains[rail_id]
@@ -842,7 +844,8 @@ private:
     //  - Keep it innermost: never run completion handling or callbacks while holding it,
     //    they take other locks and may re-enter (e.g. postRecv from a recv completion). The
     //    lock is not recursive, so a re-entry would spin forever.
-    mutable nixlLibfabricSpinLock ep_mutex_;
+    // On a cache line of its own: the progress thread writes it on every CQ read and post.
+    alignas(64) mutable nixlLibfabricSpinLock ep_mutex_;
 
     // Lock-free MPSC ring: main thread pushes, PT pops and posts
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
@@ -852,17 +855,21 @@ private:
     static constexpr size_t POST_MAX_BATCH_SIZE = 256;
     static constexpr size_t POST_POLL_INTERLEAVE_RATIO = 32;
 
-    // Whether a progress thread is handling CQ draining
+    // Whether a progress thread is handling CQ draining. Posting threads read it for every
+    // descriptor.
     bool progress_thread_enabled_ = false;
-    std::atomic<bool> progress_busy_{false};
 
     // Whether drainPostQueue() holds ep_mutex_ across an FI_MORE group (see setGroupEpLock())
     bool group_ep_lock_ = NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK != 0;
 
+    // A progress thread's claim on the rail (tryBeginProgress()), written twice on every progress
+    // of the rail. On a cache line of its own, away from progress_thread_enabled_.
+    alignas(64) std::atomic<bool> progress_busy_{false};
+
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,
     // which is recomputed from the counts on every change.
-    std::mutex vram_devices_mutex_;
+    alignas(64) std::mutex vram_devices_mutex_;
     std::map<int, size_t> vram_device_refs_;
     bool vram_shared_warned_ = false;
     std::atomic<int> vram_device_id_{VRAM_DEVICE_NONE};
