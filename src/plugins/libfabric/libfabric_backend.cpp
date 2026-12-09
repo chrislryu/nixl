@@ -1382,6 +1382,10 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
         }
     }
 
+    // With the progress thread on, a rail's small posts are staged and pushed together. The
+    // stager pushes whatever is still staged when it goes out of scope, on every return path.
+    nixlLibfabricPostStager stager(rail_manager_);
+
     for (int desc_idx = start_idx; desc_idx < end_idx; ++desc_idx) {
         const int rail_id = batch_writes ? batchingRail(local, desc_idx, xfer_base_offset) : -1;
         const bool apply_fi_more =
@@ -1432,7 +1436,8 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
                                                    xfer_base_offset,
                                                    apply_fi_more,
                                                    local[desc_idx].devId,
-                                                   is_cuda_vram);
+                                                   is_cuda_vram,
+                                                   &stager);
 
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "prepareAndSubmitTransfer failed for descriptor " << desc_idx

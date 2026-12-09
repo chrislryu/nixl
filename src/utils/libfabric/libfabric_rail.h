@@ -305,10 +305,18 @@ operator<<(std::ostream &os, const ConnectionState &state) {
  * Multiple producer threads (postXfer) push concurrently.
  * Single consumer (progress thread) pops and posts.
  * Uses fetch-add on head for multi-producer safety and freedom to execute in parallel.
+ * pushBatch() reserves the slots of several items with one fetch-add. The consumer keeps a copy
+ * of head and loads head again only once it has consumed every slot up to the copy.
  */
 template<typename T> class MpscRing {
 public:
-    MpscRing() : head_(0), tail_(0), capacity_(0), ring_(nullptr), committed_(nullptr) {}
+    MpscRing()
+        : head_(0),
+          tail_(0),
+          cached_head_(0),
+          capacity_(0),
+          ring_(nullptr),
+          committed_(nullptr) {}
 
     MpscRing(const MpscRing &) = delete;
     MpscRing(MpscRing &&) = delete;
@@ -351,6 +359,10 @@ public:
             committed_[i].store(false, std::memory_order_relaxed);
         }
         capacity_ = capacity;
+        // Start empty, with the consumer's copy of head equal to head
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
+        cached_head_ = 0;
         return true;
     }
 
@@ -367,6 +379,7 @@ public:
         capacity_ = 0;
         head_ = 0;
         tail_ = 0;
+        cached_head_ = 0;
     }
 
     void
@@ -394,13 +407,46 @@ public:
         committed_[head].store(true, std::memory_order_release);
     }
 
+    /**
+     * @brief Push n items, in order, into n consecutive slots reserved with one fetch-add.
+     *
+     * Costs one fetch-add on head and, with room for all n, one load of tail. Each slot is written
+     * once the consumer has freed it, so n may exceed the free space and even the capacity: the
+     * consumer pops the first slots while the last ones wait.
+     */
+    void
+    pushBatch(const T *items, size_t n) {
+        if (n == 0) {
+            return;
+        }
+        size_t absHead = head_.fetch_add(n, std::memory_order_relaxed);
+        size_t absTail = tail_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t absSlot = absHead + i;
+            while (absSlot - absTail >= capacity_) {
+                std::this_thread::yield();
+                absTail = tail_.load(std::memory_order_acquire);
+            }
+            const size_t slot = absSlot % capacity_;
+            ring_[slot] = items[i];
+            committed_[slot].store(true, std::memory_order_release);
+        }
+    }
+
     bool
     pop(T &item) {
         size_t absTail = tail_.load(std::memory_order_relaxed);
-        size_t absHead = head_.load(std::memory_order_acquire);
-        if (absTail == absHead) {
-            return false;
+        if (absTail == cached_head_) {
+            // Consumed up to the copy of head: load head again, and store the copy only when head
+            // moved, so polling an empty ring writes nothing.
+            size_t absHead = head_.load(std::memory_order_acquire);
+            if (absTail == absHead) {
+                return false;
+            }
+            cached_head_ = absHead;
         }
+        // The copy of head only lags head, so this slot is reserved. Its committed flag still
+        // tells whether the producer has written it.
         size_t tail = absTail % capacity_;
         // Wait for the slot to be committed (producer might still be writing)
         // NOTE: we can actually peek entries ahead if head > tail + 1, but that would require
@@ -419,7 +465,8 @@ public:
     bool
     empty() const {
         // NOTE: we don't care about order here, as long as both head and tail are loaded by the
-        // time we compare them
+        // time we compare them. This reads head itself, not the consumer's copy, so any thread
+        // may call it.
         size_t absTail = tail_.load(std::memory_order_relaxed);
         size_t absHead = head_.load(std::memory_order_relaxed);
 
@@ -431,6 +478,9 @@ public:
 private:
     alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<size_t> head_;
     alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<size_t> tail_;
+    // The consumer's copy of head_, on the line of tail_, which only the consumer writes. It is
+    // always a value head_ has had, so it never runs ahead of head_.
+    size_t cached_head_;
     size_t capacity_;
     T *ring_;
     std::atomic<bool> *committed_;
@@ -580,6 +630,10 @@ public:
     /** Enqueue a post request for the progress thread to execute */
     void
     enqueuePost(const nixlLibfabricPostRequest &req);
+
+    /** Enqueue count post requests, in order, with one reservation in the post ring */
+    void
+    enqueuePosts(const nixlLibfabricPostRequest *reqs, size_t count);
 
     /** Drain pending posts (called by progress thread) */
     nixl_status_t
