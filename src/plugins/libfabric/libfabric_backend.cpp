@@ -585,8 +585,23 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
+            // 1 lets the progress thread take a rail's endpoint lock once per FI_MORE group of
+            // posts, 0 once per post. NIXL_LIBFABRIC_PT_GROUP_EP_LOCK overrides the parameter.
+            size_t group_ep_lock = NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK;
+            LibfabricUtils::getCustomIntParam(getCustomParams(), "pt_group_ep_lock", group_ep_lock);
+            if (group_ep_lock > 1) {
+                NIXL_WARN << "Invalid pt_group_ep_lock value " << group_ep_lock
+                          << ": expecting 0 or 1, using default "
+                          << NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK;
+                group_ep_lock = NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK;
+            }
+            NIXL_INFO << "Progress thread endpoint lock: "
+                      << (group_ep_lock ? "once per FI_MORE group of posts" : "once per post")
+                      << " (pt_group_ep_lock=" << group_ep_lock << ")";
+
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
+                rail_manager_.getRail(i).setGroupEpLock(group_ep_lock != 0);
                 if (!rail_manager_.getRail(i).initPostQueue(post_queue_size)) {
                     NIXL_ERROR << "Failed to initialize post-queue for rail " << i;
                     throw std::runtime_error("Failed to initialize the rail manager: unable to "
@@ -1313,7 +1328,7 @@ nixlLibfabricEngine::batchingRail(const nixl_meta_dlist_t &local,
         return -1;
     }
     return (int)md->selected_rails_[nixlLibfabricRailManager::railSelectionIndex(
-        xfer_base_offset, desc_idx, /*batch_write=*/true, md->selected_rails_.size())];
+        xfer_base_offset, desc_idx, /*batched=*/true, md->selected_rails_.size())];
 }
 
 bool
@@ -1369,11 +1384,12 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
     // last post flushed, or its batch would never be submitted.
     // allow_fi_more is false on the thread-pool path: chunks on other threads can interleave
     // posts on the same rail, so a per-chunk walk cannot know a rail's true last post there.
-    const bool batch_writes = allow_fi_more && op_type == nixlLibfabricReq::WRITE;
+    const bool batch_posts =
+        allow_fi_more && (op_type == nixlLibfabricReq::WRITE || op_type == nixlLibfabricReq::READ);
 
     std::vector<int> last_desc_idx_per_rail(rail_manager_.getNumRails(), -1);
     std::vector<int> posts_since_flush(rail_manager_.getNumRails(), 0);
-    if (batch_writes) {
+    if (batch_posts) {
         for (int i = start_idx; i < end_idx; ++i) {
             const int rail_id = batchingRail(local, i, xfer_base_offset);
             if (rail_id >= 0) {
@@ -1387,7 +1403,7 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
     nixlLibfabricPostStager stager(rail_manager_);
 
     for (int desc_idx = start_idx; desc_idx < end_idx; ++desc_idx) {
-        const int rail_id = batch_writes ? batchingRail(local, desc_idx, xfer_base_offset) : -1;
+        const int rail_id = batch_posts ? batchingRail(local, desc_idx, xfer_base_offset) : -1;
         const bool apply_fi_more =
             useFiMore(desc_idx, rail_id, last_desc_idx_per_rail, posts_since_flush);
 

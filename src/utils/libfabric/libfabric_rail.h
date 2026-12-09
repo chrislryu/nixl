@@ -668,6 +668,14 @@ public:
         return progress_thread_enabled_;
     }
 
+    /**
+     * @brief Choose how drainPostQueue() takes the endpoint lock; set before the progress thread
+     * starts. Enabled, it keeps the lock across an FI_MORE group of posts (see ep_mutex_);
+     * disabled, it takes the lock for every post.
+     */
+    void
+    setGroupEpLock(bool enabled);
+
     /** No VRAM is registered on this rail */
     static constexpr int VRAM_DEVICE_NONE = -1;
 
@@ -772,6 +780,9 @@ private:
     // A spin lock (see nixlLibfabricSpinLock): a section is one or a few non-blocking fi_* calls.
     //  - Hold it only around the fi_* calls, never around an FI_EAGAIN retry loop, and log or
     //    handle errors after releasing it.
+    //  - Exception: with setGroupEpLock(), drainPostQueue() keeps it across an FI_MORE group of
+    //    posts; between two posts it only pops the ring, checks the CUDA context and builds the
+    //    message.
     //  - Never block or wait for another thread under it, and never run completion handling or
     //    callbacks under it: they take other locks and may re-enter, and it is not recursive.
     mutable nixlLibfabricSpinLock ep_mutex_;
@@ -786,6 +797,9 @@ private:
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
+
+    // Whether drainPostQueue() holds ep_mutex_ across an FI_MORE group (see setGroupEpLock())
+    bool group_ep_lock_ = NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK != 0;
 
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,
