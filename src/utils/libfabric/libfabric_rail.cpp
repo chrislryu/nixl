@@ -27,6 +27,7 @@
 #endif
 
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 #include <stack>
 
@@ -93,7 +94,9 @@ RequestPool::release(nixlLibfabricReq *req) const {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+    // Destroyed after the lock is released: a control request's callback may own captured state
+    std::function<void(nixl_status_t)> callback;
+    std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
 
     // GUARD: Check if already released
     if (!req->in_use) {
@@ -109,7 +112,7 @@ RequestPool::release(nixlLibfabricReq *req) const {
     req->xfer_id = 0;
     req->chunk_offset = 0;
     req->chunk_size = 0;
-    req->completion_callback = nullptr;
+    callback.swap(req->completion_callback); // leaves the request's callback empty
     req->completion_sink = nullptr;
     memset(&req->ctx, 0, sizeof(fi_context));
 
@@ -128,21 +131,29 @@ RequestPool::release(nixlLibfabricReq *req) const {
 
 size_t
 RequestPool::getActiveRequestCount() const {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+    std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
     return requests_.size() - free_indices_.size();
+}
+
+nixlLibfabricSpinLock::WaitStats
+RequestPool::lockWaitStats() const {
+    return pool_mutex_.waitStats();
 }
 
 size_t
 RequestPool::getPoolUtilization() const {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+    std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
     return ((requests_.size() - free_indices_.size()) * 100) / requests_.size();
 }
 
 nixlLibfabricReq *
 RequestPool::allocateReq(uint32_t req_id) {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
+    std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
 
     if (free_indices_.empty()) {
+        // Rare: the pool never shrinks, so it grows only when more requests are in flight than it
+        // holds. A control pool expansion registers a buffer chunk (fi_mr_reg) under the lock;
+        // waiters sleep until it ends.
         size_t old_size = requests_.size();
 
         // Try to expand the pool using the derived class implementation
@@ -700,7 +711,29 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
 }
 
 nixlLibfabricRail::~nixlLibfabricRail() {
+    logLockWaits();
     cleanup();
+}
+
+void
+nixlLibfabricRail::logLockWaits() const {
+    // A lock() that found a lock taken is normal and brief. One that slept waited for more than
+    // its spins and yields: a long section, or a holder that lost its CPU.
+    const nixlLibfabricSpinLock::WaitStats control = control_request_pool_.lockWaitStats();
+    const nixlLibfabricSpinLock::WaitStats data = data_request_pool_.lockWaitStats();
+    const nixlLibfabricSpinLock::WaitStats ep = ep_mutex_.waitStats();
+    if (control.waits == 0 && data.waits == 0 && ep.waits == 0) {
+        return;
+    }
+    std::ostringstream msg;
+    msg << "Rail " << rail_id << " lock waits (waits/sleeps): control pool " << control.waits << "/"
+        << control.sleeps << ", data pool " << data.waits << "/" << data.sleeps << ", endpoint "
+        << ep.waits << "/" << ep.sleeps;
+    if (control.sleeps + data.sleeps + ep.sleeps > 0) {
+        NIXL_INFO << msg.str();
+    } else {
+        NIXL_DEBUG << msg.str();
+    }
 }
 
 bool
@@ -947,7 +980,7 @@ nixlLibfabricRail::progressCompletionQueue() {
 
     // Only protect libfabric CQ hardware operations
     {
-        std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+        std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
 
         // Non-blocking read (used by progress thread or fallback)
         ret = fi_cq_readfrom(cq, completions, NIXL_LIBFABRIC_CQ_BATCH_SIZE, src_addrs);
@@ -1032,7 +1065,7 @@ nixlLibfabricRail::pollForCompletions() {
     struct fi_cq_err_entry err_entry = {};
     int cq_ret;
     {
-        const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+        const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
         cq_ret = fi_cq_readfrom(cq, cq_buf, NIXL_LIBFABRIC_CQ_BATCH_SIZE, src_addrs);
         if (cq_ret < 0 && cq_ret != -FI_EAGAIN) {
             fi_cq_readerr(cq, &err_entry, 0);
@@ -1334,7 +1367,7 @@ nixlLibfabricRail::postRecv(nixlLibfabricReq *req) const {
 
     int ret;
     {
-        const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+        const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
         ret = fi_recvmsg(endpoint, &msg, 0);
     }
     if (ret) {
@@ -1366,11 +1399,12 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
     // Retry indefinitely until senddata succeeds or fails for all providers
     int ret = -FI_EAGAIN;
     int attempt = 0;
+    std::chrono::microseconds backoff = NIXL_LIBFABRIC_SEND_BACKOFF_MIN;
 
     while (true) {
         // Libfabric fi_senddata call
         {
-            const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+            const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
             ret = fi_senddata(endpoint,
                               req->buffer,
                               req->buffer_size,
@@ -1412,6 +1446,11 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
                 if (progress_status == NIXL_SUCCESS) {
                     NIXL_TRACE << "Progressed completions on rail " << rail_id << " before retry";
                 }
+            } else {
+                // Only the progress thread frees the send queue, and it reads the CQ under
+                // ep_mutex_: back off so that it can take the lock
+                std::this_thread::sleep_for(backoff);
+                backoff = std::min(backoff * 2, NIXL_LIBFABRIC_SEND_BACKOFF_MAX);
             }
 
             continue;
@@ -1531,7 +1570,7 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.context = &pr.req->ctx;
                 msg.data = pr.immediate_data;
 
-                const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+                const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
                 ret = fi_writemsg(endpoint, &msg, pr.fi_flags | FI_REMOTE_CQ_DATA);
             } else {
                 struct iovec iov{};
@@ -1553,7 +1592,7 @@ nixlLibfabricRail::drainPostQueue() {
                 msg.rma_iov_count = 1;
                 msg.context = &pr.req->ctx;
 
-                const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+                const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
                 ret = fi_readmsg(endpoint, &msg, pr.fi_flags);
             }
 
@@ -1629,7 +1668,7 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
     while (true) {
         // Libfabric fi_writemsg call (supports FI_MORE flag)
         {
-            const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+            const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
             ret = fi_writemsg(endpoint, &msg, fi_flags | FI_REMOTE_CQ_DATA);
         }
 
@@ -1705,7 +1744,7 @@ nixlLibfabricRail::postRead(void *local_buffer,
     while (true) {
         // Libfabric fi_read call
         {
-            const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+            const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
             ret = fi_read(endpoint,
                           local_buffer,
                           length,
@@ -1956,20 +1995,28 @@ nixlLibfabricRail::registerMemory(void *buffer,
     NIXL_DEBUG << "Registered on rail " << rail_id << " via "
                << (regattr_flags == 0 ? "virtual address" : "FI_MR_DMABUF");
 
-    // Only an MR bound to the endpoint (FI_MR_ENDPOINT) needs the lock.
+    // Only an MR bound to the endpoint (FI_MR_ENDPOINT) needs the lock, and only around the
+    // fi_* calls: errors are logged after it is released.
     if (info->domain_attr->mr_mode & FI_MR_ENDPOINT) {
-        const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-        ret = fi_mr_bind(mr, &endpoint->fid, 0);
-        if (ret) {
-            NIXL_ERROR << "fi_mr_bind failed on rail " << rail_id << ": " << fi_strerror(-ret);
-            fi_close(&mr->fid);
+        int bind_ret;
+        int enable_ret = 0;
+        {
+            const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
+            bind_ret = fi_mr_bind(mr, &endpoint->fid, 0);
+            if (bind_ret == 0) {
+                enable_ret = fi_mr_enable(mr);
+            }
+            if (bind_ret || enable_ret) {
+                fi_close(&mr->fid);
+            }
+        }
+        if (bind_ret) {
+            NIXL_ERROR << "fi_mr_bind failed on rail " << rail_id << ": " << fi_strerror(-bind_ret);
             return NIXL_ERR_BACKEND;
         }
-
-        ret = fi_mr_enable(mr);
-        if (ret) {
-            NIXL_ERROR << "fi_mr_enable failed on rail " << rail_id << ": " << fi_strerror(-ret);
-            fi_close(&mr->fid);
+        if (enable_ret) {
+            NIXL_ERROR << "fi_mr_enable failed on rail " << rail_id << ": "
+                       << fi_strerror(-enable_ret);
             return NIXL_ERR_BACKEND;
         }
     }
@@ -2000,12 +2047,16 @@ nixlLibfabricRail::deregisterMemory(struct fid_mr *mr) const {
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    // Same rule as registerMemory: only an MR bound to the endpoint needs the EP lock.
-    std::unique_lock<std::mutex> ep_lock(ep_mutex_, std::defer_lock);
-    if (info->domain_attr->mr_mode & FI_MR_ENDPOINT) {
-        ep_lock.lock();
+    // Same rule as registerMemory: only an MR bound to the endpoint needs the EP lock, and only
+    // around fi_close().
+    int ret;
+    {
+        std::unique_lock<nixlLibfabricSpinLock> ep_lock(ep_mutex_, std::defer_lock);
+        if (info->domain_attr->mr_mode & FI_MR_ENDPOINT) {
+            ep_lock.lock();
+        }
+        ret = fi_close(&mr->fid);
     }
-    int ret = fi_close(&mr->fid);
     if (ret) {
         NIXL_ERROR << "fi_close failed on rail " << rail_id << ": " << fi_strerror(-ret);
         return NIXL_ERR_BACKEND;
@@ -2031,7 +2082,7 @@ nixlLibfabricRail::insertAddress(const void *addr,
 
     int ret;
     {
-        const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+        const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
         ret = fi_av_insert(av, addr, 1, fi_addr_out, 0, NULL);
     }
     if (ret != 1) {
@@ -2058,7 +2109,7 @@ nixlLibfabricRail::removeAddress(fi_addr_t fi_addr) const {
 
     int ret;
     {
-        const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+        const std::lock_guard<nixlLibfabricSpinLock> ep_lock(ep_mutex_);
         ret = fi_av_remove(av, &fi_addr, 1, 0);
     }
     if (ret != 0) {

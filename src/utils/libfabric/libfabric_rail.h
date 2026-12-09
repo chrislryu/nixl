@@ -140,6 +140,10 @@ public:
     size_t
     getPoolUtilization() const;
 
+    /** Waits on the pool's lock so far (see nixlLibfabricSpinLock::waitStats()) */
+    nixlLibfabricSpinLock::WaitStats
+    lockWaitStats() const;
+
     /** Expand pool by doubling its size - virtual method for subclass implementation */
     virtual nixl_status_t
     expandPool() = 0;
@@ -167,7 +171,10 @@ protected:
     mutable std::stack<size_t> free_indices_; ///< Stack of available request indices
     size_t rail_id_; ///< Rail ID for this pool
     size_t initial_pool_size_; ///< Original pool size for expansion calculations
-    mutable std::mutex pool_mutex_; ///< Thread safety protection
+
+    // Guards requests_, free_indices_ and every change of a request's in_use flag. A spin lock:
+    // a holder only moves an index and resets a few fields. expandPool() also runs under it.
+    mutable nixlLibfabricSpinLock pool_mutex_;
 };
 
 /** Buffer chunk structure for control request pool */
@@ -681,16 +688,16 @@ private:
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]
 
-    // Serializes every libfabric call on this rail's endpoint, CQ and AV. The rail opens its
-    // domain with FI_THREAD_COMPLETION, under which the provider takes no locks for these
-    // objects and the application must serialize them. With the progress thread enabled the
-    // PT posts data transfers and reads the CQ while the caller's thread still posts control
-    // messages (postSend), so both paths must hold this lock.
-    //  - Hold it only around the fi_* call itself, never around an FI_EAGAIN retry loop:
-    //    the thread that reaps completions (and so clears EAGAIN) needs the lock too.
-    //  - Keep it innermost: never run completion handling or callbacks while holding it,
-    //    they take other locks and may re-enter (e.g. postRecv from a recv completion).
-    mutable std::mutex ep_mutex_;
+    // Serializes every libfabric call on this rail's endpoint, CQ and AV: the domain is opened
+    // with FI_THREAD_COMPLETION, so the provider does not. The progress thread takes it for every
+    // post and CQ read, and other threads to post control messages (postSend).
+    //
+    // A spin lock (see nixlLibfabricSpinLock): a section is one or a few non-blocking fi_* calls.
+    //  - Hold it only around the fi_* calls, never around an FI_EAGAIN retry loop, and log or
+    //    handle errors after releasing it.
+    //  - Never block or wait for another thread under it, and never run completion handling or
+    //    callbacks under it: they take other locks and may re-enter, and it is not recursive.
+    mutable nixlLibfabricSpinLock ep_mutex_;
 
     // Lock-free MPSC ring: main thread pushes, PT pops and posts
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
@@ -725,6 +732,10 @@ private:
     // FI_AV_TABLE). Written at connection setup, read on the completion path.
     mutable std::vector<uint32_t> src_addr_to_agent_;
     mutable std::shared_mutex src_addr_mutex_;
+
+    // Logs the waits on this rail's spin locks, at info level if a waiter slept, else at debug
+    void
+    logLockWaits() const;
 
     // Separate request pools for optimal performance
     ControlRequestPool control_request_pool_;

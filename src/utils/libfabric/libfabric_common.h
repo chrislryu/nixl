@@ -22,6 +22,11 @@
 #include <string>
 #include <unordered_set>
 #include <unordered_map>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
 #include <cstring>
 #include <cassert>
 
@@ -54,6 +59,9 @@
 
 // Retry configuration constants
 #define NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS 100 // Log every N attempts to avoid spam
+// Back-off of a send that finds the send queue full while the progress thread owns the endpoint
+#define NIXL_LIBFABRIC_SEND_BACKOFF_MIN std::chrono::microseconds(10)
+#define NIXL_LIBFABRIC_SEND_BACKOFF_MAX std::chrono::microseconds(1000)
 
 // Handshake timeout (seconds) for waiting on peer's inbound handshake
 #define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S 60
@@ -293,6 +301,115 @@ template<typename T, typename U = T> struct pair_hash {
     operator()(const std::pair<T, U> &int_pair) const {
         return std::hash<T>()(int_pair.first) ^ std::hash<U>()(int_pair.second);
     }
+};
+
+/**
+ * @brief Test-and-test-and-set spin lock for short critical sections.
+ *
+ * A waiter spins on plain loads with a CPU pause hint (kSpins), then yields (kYields), then sleeps
+ * with a back-off from kMinSleep to kMaxSleep, so a long section or a preempted holder does not
+ * keep its CPU busy. The back-off restarts whenever the lock is seen free. unlock() is one release
+ * store and never enters the kernel; a sleeping waiter checks again when it wakes, so no wake-up
+ * is lost.
+ *
+ * Not recursive. Meets BasicLockable and Lockable. waitStats() counts the lock() calls that found
+ * the lock taken and the sleeps they took.
+ */
+class nixlLibfabricSpinLock {
+public:
+    struct WaitStats {
+        uint64_t waits = 0; ///< lock() calls that found the lock taken
+        uint64_t sleeps = 0; ///< sleeps those calls took
+
+        WaitStats &
+        operator+=(const WaitStats &other) noexcept {
+            waits += other.waits;
+            sleeps += other.sleeps;
+            return *this;
+        }
+    };
+
+    nixlLibfabricSpinLock() = default;
+
+    nixlLibfabricSpinLock(const nixlLibfabricSpinLock &) = delete;
+    nixlLibfabricSpinLock &
+    operator=(const nixlLibfabricSpinLock &) = delete;
+
+    void
+    lock() noexcept {
+        if (locked_.exchange(true, std::memory_order_acquire)) {
+            lockSlow();
+        }
+    }
+
+    [[nodiscard]] bool
+    try_lock() noexcept {
+        // The load keeps a polling caller from taking the line exclusive while the lock is held
+        return !locked_.load(std::memory_order_relaxed) &&
+            !locked_.exchange(true, std::memory_order_acquire);
+    }
+
+    void
+    unlock() noexcept {
+        locked_.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] WaitStats
+    waitStats() const noexcept {
+        return {waits_.load(std::memory_order_relaxed), sleeps_.load(std::memory_order_relaxed)};
+    }
+
+private:
+    // Well under a microsecond to a few microseconds, depending on the CPU: far longer than the
+    // sections this lock is for.
+    static constexpr size_t kSpins = 128;
+    // A yield returns at once when no other thread wants the CPU. Then the waiter sleeps.
+    static constexpr size_t kYields = 32;
+    // The kernel's default timer slack lengthens a short sleep by up to 50 us, so asking for less
+    // gains nothing. kMaxSleep bounds how late a waiter on a long section takes the lock.
+    static constexpr std::chrono::microseconds kMinSleep{50};
+    static constexpr std::chrono::microseconds kMaxSleep{1000};
+
+    // Out of line and cold, so lock() stays one exchange and a branch where it is inlined
+    [[gnu::noinline, gnu::cold]] void
+    lockSlow() noexcept {
+        waits_.fetch_add(1, std::memory_order_relaxed);
+        do {
+            // Restart the back-off whenever the lock was seen free: the waiter sleeps only once
+            // the lock has looked taken through the spins and yields.
+            size_t steps = 0;
+            std::chrono::microseconds sleep = kMinSleep;
+            while (locked_.load(std::memory_order_relaxed)) {
+                if (steps < kSpins) {
+                    ++steps;
+                    cpuRelax();
+                } else if (steps < kSpins + kYields) {
+                    ++steps;
+                    std::this_thread::yield();
+                } else {
+                    sleeps_.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(sleep);
+                    sleep = std::min(sleep * 2, kMaxSleep);
+                }
+            }
+        } while (locked_.exchange(true, std::memory_order_acquire));
+    }
+
+    static void
+    cpuRelax() noexcept {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        // ISB rather than YIELD: YIELD is a no-op on many Arm cores, ISB stalls briefly as PAUSE
+        __asm__ __volatile__("isb" ::: "memory");
+#endif
+    }
+
+    static_assert(std::atomic<bool>::is_always_lock_free, "the spin lock needs a lock-free flag");
+
+    std::atomic<bool> locked_{false};
+    std::atomic<uint64_t> waits_{0};
+    std::atomic<uint64_t> sleeps_{0};
 };
 
 // Global XFER_ID management
