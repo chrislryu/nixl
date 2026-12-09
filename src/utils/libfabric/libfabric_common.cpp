@@ -291,7 +291,7 @@ cudaSetCtx(bool &use_cuda_addr_wa) {
 
 // On a cache line of its own: drainPostQueue() reads it for every CUDA post, while other
 // counters here are written for every post.
-static struct alignas(64) {
+static struct alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) {
     std::atomic<uint64_t> value{0};
 } cuda_ctx_generation;
 

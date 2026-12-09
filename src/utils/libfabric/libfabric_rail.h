@@ -29,7 +29,6 @@
 #include <atomic>
 #include <thread>
 #include <ostream>
-#include <stack>
 #include <cstddef>
 
 #include "nixl.h"
@@ -119,7 +118,19 @@ static_assert(offsetof(nixlLibfabricReq, ctx) == 0,
               "back to the request");
 #pragma GCC diagnostic pop
 
-/** Thread-safe request pool with O(1) allocation/release */
+/**
+ * @brief Thread-safe request pool with O(1) allocation/release
+ *
+ * With the progress thread on, one thread allocates data requests and another releases them, so
+ * the pool has two sides with their own locks: allocateReq() pops free_indices_ under
+ * pool_mutex_, and release() pushes released_indices_ under release_mutex_. When the free list is
+ * empty, allocateReq() swaps the two lists in O(1); it expands the pool only when both are empty.
+ * Both lists are reserved for the whole pool, so no push or pop allocates.
+ *
+ * Lock order: pool_mutex_, then release_mutex_; release() takes release_mutex_ alone. A request's
+ * fields need no common lock: it reaches the releasing thread only after its allocation, and
+ * returns to allocateReq() only through the swap, after its release.
+ */
 class RequestPool {
 public:
     /** Initialize request pool with specified size */
@@ -140,11 +151,12 @@ public:
     size_t
     getPoolUtilization() const;
 
-    /** Waits on the pool's lock so far (see nixlLibfabricSpinLock::waitStats()) */
+    /** Waits on the pool's locks so far (see nixlLibfabricSpinLock::waitStats()) */
     nixlLibfabricSpinLock::WaitStats
     lockWaitStats() const;
 
-    /** Expand pool by doubling its size - virtual method for subclass implementation */
+    /** Expand pool by doubling its size - virtual method for subclass implementation. Called by
+     *  allocateReq() with pool_mutex_ held. */
     virtual nixl_status_t
     expandPool() = 0;
 
@@ -163,18 +175,29 @@ public:
     operator=(RequestPool &&) = delete;
 
 protected:
-    /** Initialize base pool structure with specified size */
+    /** Add pool_size requests to the pool. Called by the constructor, and by expandPool() with
+     *  pool_mutex_ held; takes release_mutex_. */
     void
     initializeBasePool(size_t pool_size);
 
+    // Grows only in expandPool() under pool_mutex_. A deque keeps element references valid as it
+    // grows, so release() and the completion path use request pointers without the lock.
     mutable std::deque<nixlLibfabricReq> requests_; ///< Expandable request pool
-    mutable std::stack<size_t> free_indices_; ///< Stack of available request indices
     size_t rail_id_; ///< Rail ID for this pool
     size_t initial_pool_size_; ///< Original pool size for expansion calculations
 
-    // Guards requests_, free_indices_ and every change of a request's in_use flag. A spin lock:
-    // a holder only moves an index and resets a few fields. expandPool() also runs under it.
-    mutable nixlLibfabricSpinLock pool_mutex_;
+    // requests_.size(), for release()'s bounds check: release() does not hold pool_mutex_, under
+    // which an expansion changes requests_.size(). Written only by initializeBasePool().
+    std::atomic<size_t> capacity_{0};
+
+    // Allocate side, on its own cache line. Both locks are spin locks: a holder only moves an
+    // index or swaps two vectors. expandPool() also runs under pool_mutex_.
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) mutable nixlLibfabricSpinLock pool_mutex_;
+    std::vector<size_t> free_indices_; ///< Available request indices (pool_mutex_)
+
+    // Release side
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) mutable nixlLibfabricSpinLock release_mutex_;
+    mutable std::vector<size_t> released_indices_; ///< Indices released since the last swap
 };
 
 /** Buffer chunk structure for control request pool */
@@ -406,8 +429,8 @@ public:
     }
 
 private:
-    alignas(64) std::atomic<size_t> head_;
-    alignas(64) std::atomic<size_t> tail_;
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<size_t> head_;
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<size_t> tail_;
     size_t capacity_;
     T *ring_;
     std::atomic<bool> *committed_;

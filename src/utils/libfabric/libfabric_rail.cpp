@@ -29,7 +29,6 @@
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
-#include <stack>
 
 /*
  * The value of the following libfabric EFA provider option is hard-coded on purpose.
@@ -73,13 +72,27 @@ RequestPool::RequestPool(size_t pool_size, size_t rail_id)
 void
 RequestPool::initializeBasePool(size_t pool_size) {
     size_t current_size = requests_.size();
-    requests_.resize(current_size + pool_size);
+    const size_t new_size = current_size + pool_size;
+    requests_.resize(new_size);
+    capacity_.store(new_size, std::memory_order_relaxed);
+
+    // Reserve both index lists for the whole pool, so allocateReq() and release() never allocate
+    // under their locks. The release side's new buffer is reserved before release_mutex_ is
+    // taken; only the copy and the swap run under it.
+    free_indices_.reserve(new_size);
+    std::vector<size_t> released;
+    released.reserve(new_size);
+    {
+        std::lock_guard<nixlLibfabricSpinLock> release_lock(release_mutex_);
+        released.assign(released_indices_.begin(), released_indices_.end());
+        released_indices_.swap(released);
+    }
 
     for (size_t i = current_size; i < requests_.size(); ++i) {
         requests_[i].rail_id = rail_id_;
         requests_[i].pool_index = i; // Set the pool index for deque compatibility
         requests_[i].in_use = false;
-        free_indices_.push(i);
+        free_indices_.push_back(i);
     }
 
     NIXL_DEBUG << "InitializeBasePool - Rail " << rail_id_
@@ -96,9 +109,10 @@ RequestPool::release(nixlLibfabricReq *req) const {
 
     // Destroyed after the lock is released: a control request's callback may own captured state
     std::function<void(nixl_status_t)> callback;
-    std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
+    // The release side only: the allocating thread keeps allocating meanwhile (see RequestPool)
+    std::lock_guard<nixlLibfabricSpinLock> lock(release_mutex_);
 
-    // GUARD: Check if already released
+    // GUARD: Check if already released (see RequestPool for how releases are ordered)
     if (!req->in_use) {
         NIXL_WARN << "Attempt to double-release request XFER_ID=" << req->xfer_id << " on rail "
                   << rail_id_ << " - ignoring to prevent corruption";
@@ -119,31 +133,40 @@ RequestPool::release(nixlLibfabricReq *req) const {
     // Use pool_index instead of pointer arithmetic for deque compatibility
     size_t idx = req->pool_index;
 
-    // Validate the index is within bounds
-    if (idx >= requests_.size()) {
+    // Validate the index is within bounds. A relaxed load is enough: the expansion that added
+    // this request raised capacity_ before the request was allocated.
+    const size_t capacity = capacity_.load(std::memory_order_relaxed);
+    if (idx >= capacity) {
         NIXL_ERROR << "Release Req on Rail " << rail_id_ << " invalid pool index " << idx
-                   << " for request release (pool size=" << requests_.size() << ")";
+                   << " for request release (pool size=" << capacity << ")";
         return;
     }
 
-    free_indices_.push(idx);
+    released_indices_.push_back(idx); // never reallocates: reserved for the whole pool
 }
 
 size_t
 RequestPool::getActiveRequestCount() const {
+    // Both sides, in lock order, so that no allocation or release is half done and the count is
+    // exact
     std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
-    return requests_.size() - free_indices_.size();
+    std::lock_guard<nixlLibfabricSpinLock> release_lock(release_mutex_);
+    return requests_.size() - free_indices_.size() - released_indices_.size();
 }
 
 nixlLibfabricSpinLock::WaitStats
 RequestPool::lockWaitStats() const {
-    return pool_mutex_.waitStats();
+    nixlLibfabricSpinLock::WaitStats stats = pool_mutex_.waitStats();
+    stats += release_mutex_.waitStats();
+    return stats;
 }
 
 size_t
 RequestPool::getPoolUtilization() const {
     std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
-    return ((requests_.size() - free_indices_.size()) * 100) / requests_.size();
+    std::lock_guard<nixlLibfabricSpinLock> release_lock(release_mutex_);
+    return ((requests_.size() - free_indices_.size() - released_indices_.size()) * 100) /
+        requests_.size();
 }
 
 nixlLibfabricReq *
@@ -151,9 +174,15 @@ RequestPool::allocateReq(uint32_t req_id) {
     std::lock_guard<nixlLibfabricSpinLock> lock(pool_mutex_);
 
     if (free_indices_.empty()) {
-        // Rare: the pool never shrinks, so it grows only when more requests are in flight than it
-        // holds. A control pool expansion registers a buffer chunk (fi_mr_reg) under the lock;
-        // waiters sleep until it ends.
+        // Take every index released since the last swap: an O(1) exchange of the vectors' buffers
+        std::lock_guard<nixlLibfabricSpinLock> release_lock(release_mutex_);
+        free_indices_.swap(released_indices_);
+    }
+
+    if (free_indices_.empty()) {
+        // Every request is in use. Rare: the pool never shrinks. A control pool expansion
+        // registers a buffer chunk (fi_mr_reg) under pool_mutex_; release() is not blocked, since
+        // it takes only release_mutex_.
         size_t old_size = requests_.size();
 
         // Try to expand the pool using the derived class implementation
@@ -175,8 +204,8 @@ RequestPool::allocateReq(uint32_t req_id) {
                    << old_size << " to " << requests_.size() << " requests";
     }
 
-    size_t idx = free_indices_.top();
-    free_indices_.pop();
+    size_t idx = free_indices_.back();
+    free_indices_.pop_back();
 
     nixlLibfabricReq *req = &requests_[idx];
     req->in_use = true;

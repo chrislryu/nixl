@@ -57,6 +57,10 @@
 #define NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE 8192 // For SEND/RECV notifications
 #define NIXL_LIBFABRIC_RECV_POOL_SIZE 1024 // Number of recv requests to pre-post per rail
 
+// Alignment that keeps data one thread writes off the cache lines other threads use. A fixed
+// value, not std::hardware_destructive_interference_size, which varies with compiler flags.
+#define NIXL_LIBFABRIC_CACHE_LINE_SIZE 64
+
 // Retry configuration constants
 #define NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS 100 // Log every N attempts to avoid spam
 // Back-off of a send that finds the send queue full while the progress thread owns the endpoint
