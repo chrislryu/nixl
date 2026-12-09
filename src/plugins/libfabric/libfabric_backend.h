@@ -122,10 +122,13 @@ public:
 /** Request handle for multi-rail transfer operations, and the completion sink of its requests */
 class nixlLibfabricBackendH : public nixlBackendReqH, public nixlLibfabricCompletionSink {
 private:
-    std::atomic<size_t> completed_requests_; // Atomic count of completed requests
-    std::atomic<size_t> submitted_requests_; // Total number of submitted requests
-    std::atomic<nixl_status_t> error_status_; // Error status from CQ failures
+    // Updated by the progress threads for every completion batch: on their own cache line, away
+    // from the fields posting reads for every descriptor.
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<size_t> completed_requests_;
     std::atomic<size_t> successful_requests_; // Requests that completed without an error
+    std::atomic<nixl_status_t> error_status_; // Error status from CQ failures
+    // Total number of submitted requests
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<size_t> submitted_requests_;
     std::atomic<bool> xfer_error_sent_; // Target already told about the failure
 
 public:
@@ -217,8 +220,9 @@ private:
     std::deque<std::shared_ptr<nixlLibfabricConnection>> pending_replies_;
     std::atomic<bool> cm_thread_stop_{false};
 
-    // Progress thread for rail CQs
-    std::thread progress_thread_;
+    // pt_threads progress threads with the progress thread enabled, none otherwise. Each
+    // progresses its share of the rails (see nixlLibfabricRailManager::progressActiveRails()).
+    std::vector<std::thread> progress_threads_;
     std::atomic<bool> progress_thread_stop_;
 
     // Mutex for connection state tracking
@@ -333,7 +337,10 @@ private:
     postShutdownCompletion();
     // Progress thread for rail CQs
     nixl_status_t
-    progressThread();
+    progressThread(size_t shard, size_t num_shards);
+    // Number of progress threads from pt_threads (see NIXL_LIBFABRIC_PT_THREADS_AUTO)
+    size_t
+    progressThreadCount() const;
 
 
     // Engine message processing methods.

@@ -330,6 +330,12 @@ public:
     nixl_status_t
     progressActiveRails(ProgressCudaDevice cuda_device);
 
+    /** progressActiveRails() for one of num_shards progress threads. The rails, rail 0 included,
+     *  go round robin over the shards in rail id order. A rail another thread is progressing is
+     *  skipped, so each rail has one consumer at a time. */
+    nixl_status_t
+    progressActiveRails(ProgressCudaDevice cuda_device, size_t shard, size_t num_shards);
+
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise
      */
@@ -447,12 +453,14 @@ private:
     // EFA device to rail mapping
     std::unordered_map<std::string, size_t> efa_device_to_rail_map;
 
-    // active rails with reference counting (always positive)
-    std::unordered_map<size_t, size_t> active_rails_;
+    // active rails with reference counting (always positive). Every progress loop takes the
+    // mutex, so the two have cache lines of their own, away from what posting reads.
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::unordered_map<size_t, size_t> active_rails_;
     mutable std::mutex active_rails_mutex_;
 
     // rail selection policy for DRAM memory type
-    std::unique_ptr<nixlLibfabricRailSelectionPolicy> dram_rail_selection_policy_;
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE)
+        std::unique_ptr<nixlLibfabricRailSelectionPolicy> dram_rail_selection_policy_;
 
     // get rail count limit for DRAM memory type, either computed or from user
     bool

@@ -269,6 +269,15 @@ nixlLibfabricTopology::discoverProviderWithDevices() {
     return NIXL_SUCCESS;
 }
 
+size_t
+nixlLibfabricTopology::getMaxEfaDevicesPerAccel() const {
+    size_t max_devices = 0;
+    for (const auto &[accel_pci, efa_devices] : pci_to_efa_devices) {
+        max_devices = std::max(max_devices, efa_devices.size());
+    }
+    return max_devices;
+}
+
 std::vector<std::string>
 nixlLibfabricTopology::getEfaDevicesForPci(const std::string &pci_bus_id) const {
     // Normalize PCI bus ID format to match hwloc format

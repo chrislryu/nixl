@@ -54,6 +54,10 @@
 // Default of pt_group_ep_lock: 1 takes a rail's endpoint lock once per FI_MORE group of posts
 // on the progress thread, 0 once per post
 #define NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK 1
+// pt_threads, the number of progress threads, which share the rails round robin in rail id order:
+// auto (the default) or 1 to NIXL_LIBFABRIC_MAX_PT_THREADS
+#define NIXL_LIBFABRIC_PT_THREADS_AUTO "auto"
+#define NIXL_LIBFABRIC_MAX_PT_THREADS 64
 
 // Request pool configuration constants
 #define NIXL_LIBFABRIC_CONTROL_REQUESTS_PER_RAIL 4096 // SEND/RECV operations (for notifications)

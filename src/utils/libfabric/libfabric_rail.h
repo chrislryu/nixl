@@ -662,6 +662,17 @@ public:
     void
     setProgressThreadEnabled(bool enabled);
 
+    /** Claim this rail for one progress thread; false if another thread has it */
+    bool
+    tryBeginProgress() {
+        return !progress_busy_.exchange(true, std::memory_order_acquire);
+    }
+
+    void
+    endProgress() {
+        progress_busy_.store(false, std::memory_order_release);
+    }
+
     /** Check if progress thread is enabled for this rail */
     bool
     isProgressThreadEnabled() const {
@@ -765,7 +776,8 @@ public:
     getRailInfo() const;
 
 private:
-    // Core libfabric resources
+    // Core libfabric resources. Read for every descriptor and written only at setup and teardown,
+    // so they share no cache line with what progress writes (ep_mutex_, progress_busy_).
     struct fi_info *info; // from rail_infos[rail_id]
     struct fid_fabric *fabric; // from rail_fabrics[rail_id]
     struct fid_domain *domain; // from rail_domains[rail_id]
@@ -784,7 +796,8 @@ private:
     //    message.
     //  - Never block or wait for another thread under it, and never run completion handling or
     //    callbacks under it: they take other locks and may re-enter, and it is not recursive.
-    mutable nixlLibfabricSpinLock ep_mutex_;
+    // On a cache line of its own: the progress thread writes it on every CQ read and post.
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) mutable nixlLibfabricSpinLock ep_mutex_;
 
     // Lock-free MPSC ring: main thread pushes, PT pops and posts
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
@@ -794,16 +807,21 @@ private:
     static constexpr size_t POST_MAX_BATCH_SIZE = 256;
     static constexpr size_t POST_POLL_INTERLEAVE_RATIO = 32;
 
-    // Whether a progress thread is handling CQ draining
+    // Whether a progress thread is handling CQ draining. Posting threads read it for every
+    // descriptor.
     bool progress_thread_enabled_ = false;
 
     // Whether drainPostQueue() holds ep_mutex_ across an FI_MORE group (see setGroupEpLock())
     bool group_ep_lock_ = NIXL_LIBFABRIC_DEFAULT_PT_GROUP_EP_LOCK != 0;
 
+    // A progress thread's claim on the rail (tryBeginProgress()), written twice on every progress
+    // of the rail. On a cache line of its own, away from progress_thread_enabled_.
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::atomic<bool> progress_busy_{false};
+
     // Live VRAM registrations on this rail per CUDA device (see addVramDevice()). Written on the
     // registration path under vram_devices_mutex_; the progress path only reads vram_device_id_,
     // which is recomputed from the counts on every change.
-    std::mutex vram_devices_mutex_;
+    alignas(NIXL_LIBFABRIC_CACHE_LINE_SIZE) std::mutex vram_devices_mutex_;
     std::map<int, size_t> vram_device_refs_;
     bool vram_shared_warned_ = false;
     std::atomic<int> vram_device_id_{VRAM_DEVICE_NONE};
