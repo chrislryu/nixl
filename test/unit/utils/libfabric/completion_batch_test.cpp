@@ -330,7 +330,8 @@ testInterleavedSinks(nixlLibfabricRailManager &mgr) {
     fi_addr_t peer_addr = FI_ADDR_UNSPEC;
     TEST_ASSERT(rail.insertAddress(peer_ep.data(), 7, &peer_addr) == NIXL_SUCCESS, "insert peer");
     size_t remote_writes = 0;
-    rail.setXferIdCallback([&remote_writes](uint64_t, uint32_t) { ++remote_writes; });
+    rail.setXferIdCallback(
+        [&remote_writes](uint16_t, uint32_t, uint32_t writes) { remote_writes += writes; });
 
     // Both sinks free themselves on completion. Order: A A B B B <remote write> B A
     auto *a = new RecordingSink("A", rail, 3, /*delete_when_complete=*/true);

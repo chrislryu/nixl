@@ -929,7 +929,7 @@ nixlLibfabricRail::initPostQueue(size_t post_queue_size) {
 }
 
 void
-nixlLibfabricRail::setXferIdCallback(std::function<void(uint64_t, uint32_t)> callback) {
+nixlLibfabricRail::setXferIdCallback(std::function<void(uint16_t, uint32_t, uint32_t)> callback) {
     xferIdCallback = callback;
 }
 
@@ -967,8 +967,42 @@ public:
         ++count_;
     }
 
+    // Count one remote write of xfer_id from agent. A run of writes of the same transfer from
+    // the same sender is reported once, with its count, through report.
+    void
+    addRemoteWrite(const std::function<void(uint16_t, uint32_t, uint32_t)> &report,
+                   uint16_t xfer_id,
+                   uint32_t agent) {
+        if (remote_count_ != 0 &&
+            (xfer_id != remote_xfer_id_ || agent != remote_agent_ || &report != remote_report_)) {
+            flushRemoteWrites();
+        }
+        remote_report_ = &report;
+        remote_xfer_id_ = xfer_id;
+        remote_agent_ = agent;
+        ++remote_count_;
+    }
+
+    // The agent of the last remote write's source address, to skip resolving the same address
+    // again for the rest of a run. False if this read has not resolved src_addr yet.
+    bool
+    lastSource(fi_addr_t src_addr, uint32_t &agent) const {
+        if (src_addr == FI_ADDR_NOTAVAIL || src_addr != last_src_addr_) {
+            return false;
+        }
+        agent = last_src_agent_;
+        return true;
+    }
+
+    void
+    setLastSource(fi_addr_t src_addr, uint32_t agent) {
+        last_src_addr_ = src_addr;
+        last_src_agent_ = agent;
+    }
+
     void
     flush() {
+        flushRemoteWrites();
         if (count_ == 0) {
             return;
         }
@@ -980,8 +1014,25 @@ public:
     }
 
 private:
+    void
+    flushRemoteWrites() {
+        if (remote_count_ == 0) {
+            return;
+        }
+        const uint32_t count = remote_count_;
+        remote_count_ = 0;
+        (*remote_report_)(remote_xfer_id_, remote_agent_, count);
+    }
+
     nixlLibfabricCompletionSink *sink_ = nullptr; // non-null exactly when count_ > 0
     size_t count_ = 0;
+    // non-null exactly when remote_count_ > 0
+    const std::function<void(uint16_t, uint32_t, uint32_t)> *remote_report_ = nullptr;
+    uint16_t remote_xfer_id_ = 0;
+    uint32_t remote_agent_ = 0;
+    uint32_t remote_count_ = 0;
+    fi_addr_t last_src_addr_ = FI_ADDR_NOTAVAIL;
+    uint32_t last_src_agent_ = 0;
 };
 
 void
@@ -1147,7 +1198,7 @@ nixlLibfabricRail::processCompletionQueueEntry(struct fi_cq_data_entry *comp,
 
     } else if (flags & FI_REMOTE_WRITE || flags & FI_REMOTE_CQ_DATA) {
         // Remote write completions (from fi_writemsg with remote completion) - use immediate data
-        return processRemoteWriteCompletion(comp, src_addr);
+        return processRemoteWriteCompletion(comp, src_addr, batch);
 
     } else {
         // Add more detailed warning for unknown completion flags
@@ -1340,7 +1391,8 @@ nixlLibfabricRail::processRecvCompletion(struct fi_cq_data_entry *comp, fi_addr_
 // Handle remote write completions (data arrival notification)
 nixl_status_t
 nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
-                                                fi_addr_t src_addr) const {
+                                                fi_addr_t src_addr,
+                                                CompletionBatch &batch) const {
     // Decode the immediate data format
     uint64_t msg_type = NIXL_GET_MSG_TYPE_FROM_IMM(comp->data);
     uint32_t xfer_id = NIXL_GET_XFER_ID_FROM_IMM(comp->data);
@@ -1348,7 +1400,11 @@ nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
     // For remote write completions, we don't need to post a new receive
     // The write operation doesn't consume a receive buffer
     if (msg_type == NIXL_LIBFABRIC_MSG_TRANSFER) {
-        const uint32_t agent_idx = resolveSourceAddress(src_addr);
+        uint32_t agent_idx;
+        if (!batch.lastSource(src_addr, agent_idx)) {
+            agent_idx = resolveSourceAddress(src_addr);
+            batch.setLastSource(src_addr, agent_idx);
+        }
         if (agent_idx == kUnknownAgentIdx) {
             NIXL_ERROR << "Remote write completion on rail " << rail_id
                        << " from unknown src_addr=" << src_addr << " XFER_ID=" << xfer_id
@@ -1362,8 +1418,8 @@ nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
                    << " imm_data=" << std::hex << comp->data << std::dec;
 
         if (xferIdCallback) {
-            xferIdCallback(comp->data, agent_idx);
-            NIXL_TRACE << "Called XFER_ID callback for XFER_ID " << xfer_id;
+            // Reported when the run ends or the batch is flushed
+            batch.addRemoteWrite(xferIdCallback, static_cast<uint16_t>(xfer_id), agent_idx);
         } else {
             NIXL_ERROR << "No XFER_ID callback set for rail " << rail_id;
             return NIXL_ERR_BACKEND;

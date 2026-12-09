@@ -551,9 +551,8 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                    << " rails";
         for (size_t rail_id = 0; rail_id < rail_manager_.getNumRails(); ++rail_id) {
             rail_manager_.getRail(rail_id).setXferIdCallback(
-                [this](uint64_t imm_data, uint32_t sender_peer_idx) {
-                    uint16_t xfer_id = NIXL_GET_XFER_ID_FROM_IMM(imm_data);
-                    addReceivedXferId(xfer_id, sender_peer_idx);
+                [this](uint16_t xfer_id, uint32_t sender_peer_idx, uint32_t writes) {
+                    addReceivedXferId(xfer_id, sender_peer_idx, writes);
                 });
             NIXL_DEBUG << "Set XFER_ID callback for rail " << rail_id;
         }
@@ -2252,7 +2251,9 @@ nixlLibfabricEngine::handleXferError(uint16_t notif_xfer_id,
  *****************************************/
 
 void
-nixlLibfabricEngine::addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_idx) {
+nixlLibfabricEngine::addReceivedXferId(uint16_t xfer_id,
+                                       uint32_t sender_peer_idx,
+                                       uint32_t writes) {
     const uint64_t key = makePendingKey(sender_peer_idx, xfer_id);
     std::lock_guard<std::mutex> lock(receiver_tracking_mutex_);
 
@@ -2269,8 +2270,9 @@ nixlLibfabricEngine::addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_id
                    << " notif_xfer_id=" << xfer_id << " (write arrived first)";
     }
 
-    it->second.received_completions++;
-    NIXL_DEBUG << "Incremented received count for sender_peer_idx=" << sender_peer_idx
+    it->second.received_completions += writes;
+    NIXL_DEBUG << "Added " << writes
+               << " to the received count for sender_peer_idx=" << sender_peer_idx
                << " notif_xfer_id=" << xfer_id << ": " << it->second.received_completions << "/"
                << it->second.expected_completions;
 

@@ -671,15 +671,18 @@ public:
     /**
      * @brief Add received XFER_ID with counter-based matching
      *
-     * Thread-safe method to track received data transfers.
+     * Thread-safe method to track received data transfers. Counts the writes and, if they
+     * include the last one a received notification waited for, releases that notification,
+     * under a single hold of receiver_tracking_mutex_.
      *
      * @param[in] xfer_id 16-bit transfer ID that was received
      * @param[in] sender_peer_idx The SENDER's index in our agent_names_ table, resolved
      *            from the source address of the write completion. Combined with
      *            xfer_id to form the pending_notifications_ joint key.
+     * @param[in] writes Number of writes of this transfer from this sender to count
      */
     void
-    addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_idx);
+    addReceivedXferId(uint16_t xfer_id, uint32_t sender_peer_idx, uint32_t writes);
 
     // Notification Queuing Helper Methods
     /**
